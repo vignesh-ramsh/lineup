@@ -1097,7 +1097,16 @@ class LineupProvider:
         self._opened = False
 
     async def health(self) -> dict:
-        return {"ok": True, "queues": self.queues()}
+        """The standard report (admin/_health.py describes it) plus the original `queues` key."""
+        queues = self.queues()
+        scheduled = len(self.scheduled_tasks())
+        return {
+            "ok": True,
+            "queues": queues,
+            "summary": "Background workers and the scheduler.",
+            "checks": [{"label": "Queues", "status": "ok" if queues else "warning", "detail": ", ".join(queues) if queues else "No queue is configured"}],
+            "metrics": [{"label": "Queues", "value": len(queues)}, {"label": "Scheduled tasks", "value": scheduled}],
+        }
 
     # ------------------------------------------------------------------ #
     # Durable-queue recovery — the worker-side half of items 15/19's fix
