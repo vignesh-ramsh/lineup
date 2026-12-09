@@ -1,5 +1,7 @@
 [plugin]
 name = "lineup"
+title = "Lineup"
+description = "Background workers and job queues."
 version = "0.1.0"
 capability = "lineup"
 requires = ["redix", "pgdb"]
