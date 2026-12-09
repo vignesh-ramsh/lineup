@@ -1103,7 +1103,6 @@ class LineupProvider:
         return {
             "ok": True,
             "queues": queues,
-            "summary": "Background workers and the scheduler.",
             "checks": [{"label": "Queues", "status": "ok" if queues else "warning", "detail": ", ".join(queues) if queues else "No queue is configured"}],
             "metrics": [{"label": "Queues", "value": len(queues)}, {"label": "Scheduled tasks", "value": scheduled}],
         }
