@@ -168,6 +168,8 @@ QUEUE_PREFIX = "lineup:"
 # (_heartbeat_job_lease, below) — a lapsed lease past this point means the
 # heartbeat itself stopped (a real crash), not merely "the job ran long."
 _JOB_LEASE_SECONDS = 60
+#: Set on the queue wrapper of a task, pointing at the function the plugin wrote (see _reapable_target).
+_ORIGINAL_FN_ATTR = "_arc_original_fn"
 # A third of the lease — same margin redix's own _RenewingLock uses.
 _LEASE_RENEW_INTERVAL_SECONDS = _JOB_LEASE_SECONDS / 3
 _REAP_INTERVAL_SECONDS = 15
@@ -178,6 +180,11 @@ _REAP_INTERVAL_SECONDS = 15
 # than a normal wait and short enough that a job whose kick failed (Redis
 # down) still runs promptly through the database.
 REQUEUE_GRACE_KEY = "lineup_requeue_grace_seconds"
+# The longest one job may run. A job stuck on something outside ARC otherwise keeps its database
+# connection for as long as the worker lives; a few of them empty the pool, the jobs' own lease
+# renewals can no longer get a connection, and the reaper in every web process then re-runs them.
+JOB_TIMEOUT_KEY = "lineup_job_timeout_seconds"
+_DEFAULT_JOB_TIMEOUT_SECONDS = 1800
 _DEFAULT_REQUEUE_GRACE_SECONDS = 120
 # A "Running" row with no lease was written by a worker running code from
 # before workers took a lease. Such a row is only reclaimed once it has been
@@ -217,6 +224,8 @@ class LineupProvider:
         self._redis_url = redis_url
         self._brokers: dict[str, ListQueueBroker] = {}
         self._tasks: dict[str, Any] = {}
+        # task name -> its own time limit from `@arc.relay.task(timeout=...)` (0 = unlimited)
+        self._task_timeouts: dict[str, float] = {}
         self._task_queue: dict[str, str] = {}  # task_name -> queue, for enqueue()'s own Queued log row
         # task_name -> (module_path, qualname) of the ORIGINAL, undecorated
         # function a @task(...) wrapped — captured at registration time,
@@ -339,8 +348,38 @@ class LineupProvider:
             finally:
                 self._loading_plugin = None
 
+    def _job_timeout_for(self, task_name: str) -> float | None:
+        """The time limit for one job: the task's own `timeout=` if it declared one, else the
+        `lineup_job_timeout_seconds` setting. None = no limit. An unusable setting falls back to
+        the default, so the runner keeps working whatever someone typed into settings."""
+        value: Any = self._task_timeouts.get(task_name)
+        if value is None:
+            try:
+                value = float(self._kernel.settings.get(JOB_TIMEOUT_KEY))
+            except (TypeError, ValueError, KeyError):
+                value = float(_DEFAULT_JOB_TIMEOUT_SECONDS)
+            if value < 0:
+                value = float(_DEFAULT_JOB_TIMEOUT_SECONDS)
+        return float(value) or None
+
+    async def _run_with_deadline(self, task_name: str, call: Callable[[], Awaitable[Any]]) -> Any:
+        """Runs `call()` under the job's time limit. On expiry the job is cancelled, which makes
+        every `async with arc.pgdb.acquire()` inside it hand its connection back, and TimeoutError
+        is raised saying why (it becomes the job's recorded error)."""
+        limit = self._job_timeout_for(task_name)
+        if limit is None:
+            return await call()
+        deadline = asyncio.timeout(limit)
+        try:
+            async with deadline:
+                return await call()
+        except TimeoutError:
+            if not deadline.expired():
+                raise  # the job's own timeout, not ours
+            raise TimeoutError(f"job ran longer than {limit:g}s and was cancelled") from None
+
     def task(
-        self, *, queue: str = DEFAULT_QUEUE, cron: str | None = None
+        self, *, queue: str = DEFAULT_QUEUE, cron: str | None = None, timeout: float | None = None
     ) -> Callable[[Callable[..., Awaitable[Any]]], Any]:
         """Prefer `arc.relay.task(...)` in plugin code (docs/arc.MD §3.15)
         — this is what it delegates to when lineup is installed, exposed
@@ -355,13 +394,21 @@ class LineupProvider:
         it's still independently callable via `enqueue()` too, e.g. "run
         the nightly job right now" from an admin action). The cron string
         is validated immediately, not left to fail silently the first time
-        the scheduler polls it."""
+        the scheduler polls it.
+
+        `timeout=` is this task's own time limit in seconds, instead of the
+        `lineup_job_timeout_seconds` setting (0 = this task may run without
+        limit). A job that goes over is cancelled and recorded as failed."""
 
         def decorator(fn: Callable[..., Awaitable[Any]]) -> Any:
             plugin = self._loading_plugin or self._kernel.current_plugin() or "<direct>"
             task_name = f"{plugin}.{fn.__name__}"
             if task_name in self._tasks:
                 raise RuntimeError(f"lineup task '{task_name}' is already registered.")
+            if timeout is not None:
+                if timeout < 0:
+                    raise ValueError(f"lineup task '{task_name}': timeout must be 0 or more seconds, got {timeout!r}")
+                self._task_timeouts[task_name] = float(timeout)
 
             # Captured off the ORIGINAL fn, before `wrapped` below replaces
             # it — see _task_paths' own docstring in __init__.
@@ -428,7 +475,7 @@ class LineupProvider:
                     # durable job answers "which request, which user" just
                     # like it does in the process that enqueued it.
                     with self._bind_context(labels):
-                        return await fn(*args, **kwargs)
+                        return await self._run_with_deadline(task_name, lambda: fn(*args, **kwargs))
                 except asyncio.CancelledError:
                     # See the identical branch in _register_dispatch_task's
                     # own _dispatch above for the full reasoning — this is
@@ -462,6 +509,7 @@ class LineupProvider:
                         claim_token=claim.token,
                     )
 
+            setattr(wrapped, _ORIGINAL_FN_ATTR, fn)
             broker = self._broker_for(queue)
             decorated = broker.task(task_name=task_name, **labels)(wrapped)
             self._tasks[task_name] = decorated
@@ -965,7 +1013,7 @@ class LineupProvider:
                 for part in qualname.split("."):
                     target = getattr(target, part)
                 with self._bind_context(labels):
-                    await target(*args, **kwargs)
+                    await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
             except asyncio.CancelledError:
                 # A worker shutting down (SIGTERM, a deploy, `arc lineup
                 # worker` stopping) cancels every in-flight dispatch task —
@@ -1148,7 +1196,7 @@ class LineupProvider:
             return float(_DEFAULT_REQUEUE_GRACE_SECONDS)
         return value if value >= 0 else float(_DEFAULT_REQUEUE_GRACE_SECONDS)
 
-    async def _reap_and_run_stale(self, limit: int = 10) -> int:
+    async def _reap_and_run_stale(self, limit: int | None = None) -> int:
         """Claims lineup-owned jobs (`executor='lineup'`) abandoned by a
         dead process — stuck 'Queued' because the kick to Redis/Valkey never
         landed or nobody's listening on that queue right now, or stuck
@@ -1191,6 +1239,8 @@ class LineupProvider:
         lease clock (already ticking since its own claim UPDATE above)
         while rows 1..N-1 ran first, shrinking its real runway before its
         own heartbeat even gets to start."""
+        if limit is None:
+            limit = _reap_batch_size(getattr(getattr(arc, "pgdb", None), "max_size", None))
         started_at = arc.tz.utcnow()
         lease_until = arc.tz.add(seconds=_JOB_LEASE_SECONDS, base=started_at)
         claim_token = uuid.uuid4().hex
@@ -1280,6 +1330,24 @@ class LineupProvider:
         except asyncio.CancelledError:
             pass
 
+    def _reapable_target(self, task_name: str, module_path: str, qualname: str) -> Callable[..., Awaitable[Any]]:
+        """The plain function a reaped row should call.
+
+        What a task's module attribute holds is the queue-wrapped task (`wrapped` in task()), which needs
+        the context only a TaskIQ worker injects, so calling it from here fails. The reaper has already
+        claimed the row and logs its outcome itself, so it runs the ORIGINAL function. That is looked up in
+        this process's own task registry first (by the row's task name: it does not depend on how the
+        module was imported), then, for a task this process did not register, through the module path."""
+        original = getattr(getattr(self._tasks.get(task_name), "original_func", None), _ORIGINAL_FN_ATTR, None)
+        if original is not None:
+            return original
+        module = importlib.import_module(module_path)
+        target: Any = module
+        for part in qualname.split("."):
+            target = getattr(target, part)
+        inner = getattr(getattr(target, "original_func", None), _ORIGINAL_FN_ATTR, None)
+        return inner if inner is not None else target
+
     async def _run_claimed_row(self, row: Any) -> None:
         payload = row["payload"] or {}
         module_path, qualname = payload.get("module"), payload.get("qualname")
@@ -1295,11 +1363,8 @@ class LineupProvider:
                     f"refusing to run reaped job '{module_path}.{qualname}' — its root module "
                     f"is not an installed ARC plugin package."
                 )
-            module = importlib.import_module(module_path)
-            target: Any = module
-            for part in qualname.split("."):
-                target = getattr(target, part)
-            await target(*args, **kwargs)
+            target = self._reapable_target(task_name, module_path, qualname)
+            await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
         except asyncio.CancelledError:
             status, error = "cancelled", "reaper task was cancelled (process shutdown)"
             raise
@@ -1337,15 +1402,23 @@ class LineupProvider:
 CONCURRENCY_KEY = "lineup_concurrency"
 
 
+def _reap_batch_size(pool_size: int | None) -> int:
+    """How many abandoned jobs one reaper pass takes on. The pass waits for all of them, in a web
+    server as much as in a worker, and each may hold a database connection: a batch as big as the
+    pool would leave the web server with none for its requests for as long as the jobs run."""
+    return max(1, min(10, pool_size // 4)) if pool_size else 10
+
+
 def register(kernel: Any) -> None:
     kernel.settings.declare(
         CONCURRENCY_KEY,
         type=int,
         default=0,
         doc="How many background jobs one worker runs at the same time, across all the queues it handles. `0` (the "
-        "default) means as many as it has database connections, so a burst of jobs waits in the queue instead "
-        "of piling up inside the worker and timing out. Raise it for jobs that mostly wait for something else "
+        "default) means as many as it has database connections less two (kept free for the jobs' own bookkeeping), so a burst "
+        "of jobs waits in the queue instead of piling up inside the worker and timing out. Raise it for jobs that mostly wait for something else "
         "(web calls, email), and raise the database connections with it.",
+        applies="restart",
     )
     kernel.settings.declare(
         REQUEUE_GRACE_KEY,
@@ -1355,6 +1428,16 @@ def register(kernel: Any) -> None:
         "over and run it themselves. Normally a worker picks a job up within a moment; this only matters when "
         "Redis lost the job or every worker is busy. Too low and a job that is merely waiting its turn may be "
         "run twice; too high and a job lost by Redis waits that long before it runs.",
+    )
+    kernel.settings.declare(
+        JOB_TIMEOUT_KEY,
+        type=int,
+        default=_DEFAULT_JOB_TIMEOUT_SECONDS,
+        doc="The longest one background job may run, in seconds. A job that goes over is stopped and recorded as "
+        "failed, which also gives back the database connection it was holding: without this a job stuck on "
+        "something outside ARC keeps its connection until the worker restarts, and a few of them leave the worker "
+        "and the web servers without any. If not set, 1800 (30 minutes). 0 means no limit. A single task can set "
+        "its own with `@arc.relay.task(timeout=...)`.",
     )
     from .sharing import declare_settings as declare_sharing_settings
 

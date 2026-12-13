@@ -191,13 +191,18 @@ def _run_swallowing_shutdown_noise(coro: "asyncio.coroutines.Coroutine") -> None
 def job_concurrency_per_queue(n_queues: int, *, configured: int | None, pool_size: int | None) -> int | None:
     """How many jobs one queue's listener may run at once, so that a worker process as a whole
     runs no more jobs than `lineup_concurrency` (or, by default, than its database pool has
-    connections). None = leave taskiq's own default, which is NO limit at all: every job a queue
+    connections, less the two kept free for job bookkeeping). None = leave taskiq's own default, which is NO limit at all: every job a queue
     delivers starts immediately, each one wanting a connection, until the pool is empty and the
     rest time out waiting. Measured: 600 queued jobs against 8 workers pushed PostgreSQL to 97 of
     100 connections and failed 1,438 web requests. Never less than 1 per queue."""
-    total = configured or pool_size
+    total = configured
     if not total:
-        return None
+        if not pool_size:
+            return None
+        # Keep a few connections free for the jobs' own bookkeeping: claiming a job, renewing its lease
+        # every 20 s, writing its result, and the reaper. With every connection held by a running job, a
+        # stuck job means the leases cannot be renewed, and every other process then re-runs those jobs.
+        total = pool_size - (2 if pool_size >= 6 else 1 if pool_size >= 3 else 0)
     return max(1, total // max(1, n_queues))
 
 

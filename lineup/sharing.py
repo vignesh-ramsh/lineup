@@ -67,6 +67,7 @@ def declare_settings(kernel: Any) -> None:
         "one slot free for it. A job that is running cannot be interrupted, so a worker that borrowed a long "
         "job is busy until it ends: turn this on when your jobs are short, and list queues with long or "
         "sensitive jobs in `lineup_strict_queues`. Takes effect within a few seconds, no restart needed.",
+        applies="restart",
     )
     kernel.settings.declare(
         STRICT_KEY,
@@ -76,6 +77,7 @@ def declare_settings(kernel: Any) -> None:
         "list (for example `mail,filer`). Workers of other queues never take jobs from a queue listed here, and "
         "the workers of a listed queue never take jobs from other queues. Use it for a queue whose throughput is "
         "limited on purpose (an email provider's rate limit) or whose jobs are slow or heavy.",
+        applies="restart",
     )
 
 
