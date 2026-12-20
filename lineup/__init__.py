@@ -447,7 +447,7 @@ class LineupProvider:
             # WAS."
             async def wrapped(*args: Any, context: Context = TaskiqDepends(), **kwargs: Any) -> Any:
                 started_at = arc.tz.utcnow()
-                labels = context.message.labels
+                labels = self._with_actor(context.message.labels, task_name)
                 job_type = "Scheduler" if labels.get("schedule_id") else "Task"
                 request_id, triggered_by = self._context_from(labels)
                 # Claim the row before running (see _claim_for_run). A
@@ -786,13 +786,23 @@ class LineupProvider:
             return contextlib.nullcontext()
 
     @staticmethod
+    def _with_actor(labels: Any, task_name: str) -> dict:
+        """`labels`, plus an `arc_ctx_actor` naming this job when it carries no user or actor of its own: a
+        scheduler-fired run is `cron:<task>`, anything else `job:<task>`. Without it, a write the job makes
+        would be recorded as whoever started this worker process."""
+        labels = dict(labels or {})
+        if not labels.get("arc_ctx_user") and not labels.get("arc_ctx_actor"):
+            labels["arc_ctx_actor"] = f"{'cron' if labels.get('schedule_id') else 'job'}:{task_name}"
+        return labels
+
+    @staticmethod
     def _context_from(labels: Any) -> tuple[str | None, str | None]:
         """(request_id, triggered_by) straight off the message labels, for
         the `_job_log` row — read directly rather than through relay's
         contextvar so the log line is still correct when relay isn't
         installed at all."""
         labels = labels or {}
-        return labels.get("arc_ctx_request_id"), labels.get("arc_ctx_user")
+        return labels.get("arc_ctx_request_id"), labels.get("arc_ctx_user") or labels.get("arc_ctx_actor")
 
     def tasks(self) -> dict[str, Any]:
         """Every registered task, keyed by its `{plugin}.{fn.__name__}`
@@ -990,7 +1000,7 @@ class LineupProvider:
             started_at = arc.tz.utcnow()
             task_name = f"{module_path}.{qualname}"
             queued_by = module_path.split(".")[0] if module_path else None
-            labels = context.message.labels
+            labels = self._with_actor(context.message.labels, task_name)
             request_id, triggered_by = self._context_from(labels)
             claim = await self._claim_for_run(task_id=context.message.task_id, started_at=started_at)
             if claim.skip:
@@ -1364,7 +1374,9 @@ class LineupProvider:
                     f"is not an installed ARC plugin package."
                 )
             target = self._reapable_target(task_name, module_path, qualname)
-            await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
+            reaped_labels = {"arc_ctx_request_id": row["request_id"], "arc_ctx_actor": row["triggered_by"]}
+            with self._bind_context(self._with_actor({k: v for k, v in reaped_labels.items() if v}, task_name)):
+                await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
         except asyncio.CancelledError:
             status, error = "cancelled", "reaper task was cancelled (process shutdown)"
             raise
