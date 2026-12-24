@@ -18,7 +18,7 @@ def _provider(setting=None, per_task=None):
             raise KeyError(key)
         return values[key]
 
-    p._kernel = types.SimpleNamespace(settings=types.SimpleNamespace(get=get))
+    p._kernel = types.SimpleNamespace(settings=types.SimpleNamespace(get=get), has=lambda name: False)
     p._task_timeouts = per_task or {}
     return p
 
@@ -100,3 +100,27 @@ def test_the_reaper_never_takes_a_batch_as_big_as_the_pool():
     assert _reap_batch_size(40) == 10
     assert _reap_batch_size(2) == 1
     assert _reap_batch_size(None) == 10
+
+
+async def test_a_job_runs_inside_relays_transaction_and_under_the_limit():
+    seen = []
+
+    async def run_in_transaction(call):
+        seen.append("begin")
+        try:
+            return await call()
+        except BaseException as exc:
+            seen.append(type(exc).__name__)
+            raise
+
+    p = _provider(setting=0, per_task={"a.hang": 0.05})
+    p._kernel.has = lambda name: name == "relay"
+    p._kernel.get = lambda name: types.SimpleNamespace(run_in_transaction=run_in_transaction)
+
+    async def ok():
+        return 7
+
+    assert await p._run_with_deadline("a.ok", ok) == 7
+    with pytest.raises(TimeoutError, match="longer than"):
+        await p._run_with_deadline("a.hang", lambda: asyncio.sleep(3600))
+    assert seen == ["begin", "begin", "CancelledError"]  # so the transaction sees the cancellation and rolls back

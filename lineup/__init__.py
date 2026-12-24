@@ -211,6 +211,18 @@ class _Claim:
         self.token = token
 
 
+class PreparedJob:
+    """A job ready to go: `row` is its Queued `_job_log` row (`queued_at` is set when it is saved), `kick` sends its message to the worker. Apart, so
+    that relay can save the row inside the transaction the job was queued in and send the message after it."""
+
+    __slots__ = ("kick", "queue", "row")
+
+    def __init__(self, row: dict, queue: str, kick: Callable[[], Awaitable[Any]]) -> None:
+        self.row = row
+        self.queue = queue
+        self.kick = kick
+
+
 class CronValueError(ValueError):
     """Raised at registration time for a malformed cron expression —
     failing fast here beats discovering it only once the scheduler process
@@ -363,16 +375,18 @@ class LineupProvider:
         return float(value) or None
 
     async def _run_with_deadline(self, task_name: str, call: Callable[[], Awaitable[Any]]) -> Any:
-        """Runs `call()` under the job's time limit. On expiry the job is cancelled, which makes
+        """Runs `call()` as one transaction (all of the job's arc.relay writes, or none), under the job's time limit. On expiry the job is cancelled, which makes
         every `async with arc.pgdb.acquire()` inside it hand its connection back, and TimeoutError
         is raised saying why (it becomes the job's recorded error)."""
         limit = self._job_timeout_for(task_name)
+        in_transaction = getattr(self._relay(), "run_in_transaction", None)
+        run = call if in_transaction is None else lambda: in_transaction(call)
         if limit is None:
-            return await call()
+            return await run()
         deadline = asyncio.timeout(limit)
         try:
             async with deadline:
-                return await call()
+                return await run()
         except TimeoutError:
             if not deadline.expired():
                 raise  # the job's own timeout, not ours
@@ -548,20 +562,9 @@ class LineupProvider:
     # essentially instantly (asyncio.create_task, no real queue), so
     # there's no meaningful "queued and waiting" period to show anyway.
     # ------------------------------------------------------------------ #
-    async def _log_job_queued(
-        self,
-        *,
-        task_id: str,
-        task_name: str,
-        queue: str,
-        job_type: str,
-        queued_by: str | None,
-        request_id: str | None,
-        triggered_by: str | None,
-        payload: dict | None = None,
-    ) -> None:
+    async def _log_job_queued(self, row: dict) -> None:
         """`payload`, when present, is what makes this row durable — see
-        enqueue()/enqueue_by_path() below, which write it BEFORE ever
+        dispatch_job() below, which writes it BEFORE ever
         touching Redis/Valkey, and _reap_and_run_stale, which reconstructs and
         runs a job from `payload` alone if nothing ever picks it up off
         Redis/Valkey. None (a task whose original fn wasn't cleanly resolvable,
@@ -574,24 +577,9 @@ class LineupProvider:
         job still dispatches normally over Redis/Valkey right after — no
         durability for that one call, no other change in behavior either."""
         try:
-            await arc.pgdb.insert(
-                "_job_log",
-                {
-                    "task_id": task_id,
-                    "task_name": task_name,
-                    "queue": queue,
-                    "executor": "lineup",
-                    "job_type": job_type,
-                    "queued_by": queued_by,
-                    "status": "Queued",
-                    "request_id": request_id,
-                    "triggered_by": triggered_by,
-                    "payload": payload,
-                    "queued_at": arc.tz.utcnow(),
-                },
-            )
+            await arc.pgdb.insert("_job_log", {**row, "queued_at": arc.tz.utcnow()})
         except Exception as exc:
-            logger.error(f"failed to write Queued _job_log row for {task_name}: {exc}")
+            logger.error(f"failed to write Queued _job_log row for {row['task_name']}: {exc}")
 
     async def _claim_for_run(self, *, task_id: str, started_at: datetime) -> _Claim:
         """The worker-side start of a job: claim the job's `_job_log` row
@@ -838,58 +826,76 @@ class LineupProvider:
                 f"loaded via register_tasks() first, or use enqueue_by_path()/"
                 f"arc.relay.enqueue() for a plain function instead."
             )
+        await self.dispatch_job(self.prepare_job(fn, args, kwargs))
+
+    def prepare_job(self, fn: Any, args: tuple, kwargs: dict, *, queue: str = DEFAULT_QUEUE) -> PreparedJob:
+        """Everything about a job that is decided when it is queued: its `_job_log` row and the message that
+        will wake a worker. Neither is written or sent yet; dispatch_job() does that.
+
+        A declared task goes to its own queue; any other function goes to `queue` and must be one a worker can
+        import again (check_resolvable() raises TypeError here if not).
+
+        Durability (docs/"Missing Failure-Mode Audits", items 15/19): the row carries a payload the job can be
+        rebuilt from (always, for a plain function; for a task, when its original function resolved cleanly at
+        registration, _task_paths), and is saved BEFORE Redis/Valkey is touched, under a task_id WE choose
+        (AsyncKicker.with_task_id). A kick that then fails loses nothing: _reap_and_run_stale runs the job
+        from its row on a later pass, without needing Redis/Valkey at all."""
         labels = self._context_labels()
         request_id, triggered_by = self._context_from(labels)
-        queue = self._task_queue.get(fn.task_name, DEFAULT_QUEUE)
-
-        # Durability fix (docs/"Missing Failure-Mode Audits", items 15/19):
-        # the Queued row — WITH a reconstructable payload, when this task's
-        # original fn resolved cleanly at registration (_task_paths) — is
-        # written FIRST, before Redis/Valkey is touched at all, using a
-        # task_id WE generate rather than one TaskIQ hands back afterward
-        # (AsyncKicker.with_task_id lets a kick carry a caller-chosen id).
-        # That ordering is the whole point: if the write never happens (a
-        # write that then rolls back — see relay/background_jobs.py's own
-        # gate on this, which is what decides whether enqueue() is even
-        # called at all), no message is EVER dispatched. If the write
-        # happens but the kick then fails (the Redis/Valkey server is
-        # down), the job is NOT lost the way it used to be — it's a
-        # durable "Queued" row with a payload, and _reap_and_run_stale
-        # will find and run it directly off that row on its next pass,
-        # without needing Redis/Valkey at all.
         task_id = str(uuid.uuid4())
-        original = self._task_paths.get(fn.task_name)
-        payload = (
-            {"module": original[0], "qualname": original[1], "args": list(args), "kwargs": kwargs}
-            if original is not None
-            else None
-        )
-        await self._log_job_queued(
-            task_id=task_id,
-            task_name=fn.task_name,
-            queue=queue,
-            job_type="Task",
-            queued_by=fn.task_name.split(".")[0],
-            request_id=request_id,
-            triggered_by=triggered_by,
-            payload=payload,
-        )
+        if self.is_task(fn):
+            queue = self._task_queue.get(fn.task_name, DEFAULT_QUEUE)
+            task_name, reference, make_kicker = fn.task_name, self._task_paths.get(fn.task_name), fn.kicker
+            message_args, message_kwargs = args, kwargs
+        else:
+            reference = module_path, qualname = self.check_resolvable(fn)
+            self._broker_for(queue)  # ensures the dispatch task below actually exists
+            task_name, make_kicker = f"{module_path}.{qualname}", self._dispatch_tasks[queue].kicker
+            message_args, message_kwargs = (module_path, qualname, list(args), kwargs), {}
 
-        kicker = fn.kicker().with_task_id(task_id)
-        try:
+        async def kick() -> None:
+            kicker = make_kicker().with_task_id(task_id)
             # .with_labels(...) rather than a plain .kiq(): this is
             # TaskIQ's own supported way to attach PER-KICK labels (the same
             # mechanism its scheduler uses to stamp schedule_id), as opposed
             # to the STATIC labels declared once at broker.task() time.
             if labels:
-                await kicker.with_labels(**labels).kiq(*args, **kwargs)
-            else:
-                await kicker.kiq(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - the row is already durable; see docstring above
-            logger.warning(
-                f"lineup kick failed for {fn.task_name} (task_id={task_id}): {exc} — "
-                f"job remains durably queued, the reaper will pick it up"
-            )
+                kicker = kicker.with_labels(**labels)
+            try:
+                await kicker.kiq(*message_args, **message_kwargs)
+            except Exception as exc:  # noqa: BLE001 - the row is already durable; see docstring above
+                logger.warning(
+                    f"lineup kick failed for {task_name} (task_id={task_id}): {exc} — "
+                    f"job remains durably queued, the reaper will pick it up"
+                )
+
+        row = {
+            "task_id": task_id,
+            "task_name": task_name,
+            "queue": queue,
+            "executor": "lineup",
+            "job_type": "Task",
+            "queued_by": task_name.split(".")[0] or None,
+            "status": "Queued",
+            "request_id": request_id,
+            "triggered_by": triggered_by,
+            "payload": (
+                {"module": reference[0], "qualname": reference[1], "args": list(args), "kwargs": kwargs}
+                if reference is not None
+                else None
+            ),
+        }
+        return PreparedJob(row, queue, kick)
+
+    async def dispatch_job(self, job: PreparedJob, *, stored: bool = False) -> None:
+        """Saves the job's row, unless the transaction it was queued in already did (`stored`), then wakes a
+        worker."""
+        if not stored:
+            await self._log_job_queued(job.row)
+        await self._ensure_started(
+            job.queue
+        )  # a queue first touched after open() still gets a real startup()
+        await job.kick()
 
     # ------------------------------------------------------------------ #
     # Ad hoc dispatch — no @task decoration, no tasks/ directory. Only the
@@ -1074,43 +1080,7 @@ class LineupProvider:
         Validates `fn` via check_resolvable() before ever touching Redis/Valkey
         — a bad reference fails here, synchronously, not inside a worker
         process minutes or hours later."""
-        module_path, qualname = self.check_resolvable(fn)
-        self._broker_for(queue)  # ensures the dispatch task below actually exists
-        await self._ensure_started(
-            queue
-        )  # a queue first touched after open() still gets a real startup()
-        dispatch = self._dispatch_tasks[queue]
-        labels = self._context_labels()
-        request_id, triggered_by = self._context_from(labels)
-
-        # Same write-before-push ordering as enqueue() above, and the same
-        # reasoning — see that method's docstring. check_resolvable()
-        # already proved module_path/qualname resolve, so this payload is
-        # always reconstructable (unlike enqueue()'s, which can be None).
-        task_id = str(uuid.uuid4())
-        payload = {"module": module_path, "qualname": qualname, "args": list(args), "kwargs": kwargs}
-        await self._log_job_queued(
-            task_id=task_id,
-            task_name=f"{module_path}.{qualname}",
-            queue=queue,
-            job_type="Task",
-            queued_by=module_path.split(".")[0] if module_path else None,
-            request_id=request_id,
-            triggered_by=triggered_by,
-            payload=payload,
-        )
-
-        kicker = dispatch.kicker().with_task_id(task_id)
-        try:
-            if labels:
-                await kicker.with_labels(**labels).kiq(module_path, qualname, list(args), kwargs)
-            else:
-                await kicker.kiq(module_path, qualname, list(args), kwargs)
-        except Exception as exc:  # noqa: BLE001 - the row is already durable; see enqueue()'s docstring
-            logger.warning(
-                f"lineup kick failed for {module_path}.{qualname} (task_id={task_id}): {exc} — "
-                f"job remains durably queued, the reaper will pick it up"
-            )
+        await self.dispatch_job(self.prepare_job(fn, args, kwargs, queue=queue))
 
     # ------------------------------------------------------------------ #
     # Lifecycle — async def open()/close(), the same duck-typed contract
