@@ -173,6 +173,7 @@ _ORIGINAL_FN_ATTR = "_arc_original_fn"
 # A third of the lease — same margin redix's own _RenewingLock uses.
 _LEASE_RENEW_INTERVAL_SECONDS = _JOB_LEASE_SECONDS / 3
 _REAP_INTERVAL_SECONDS = 15
+WORKER_DIED = "The worker stopped before the job finished."
 # Setting: how long a job may sit in "Queued" before the reaper treats it as
 # undelivered. A job waiting its turn in the Redis list (every worker busy)
 # is NOT abandoned, and a reaper that took it after a few seconds ran it a
@@ -199,9 +200,8 @@ class _Claim:
 
     `skip` - another process already owns (or finished) this job; do not run
     it. `token`/`row_id` - set when this worker holds the claim, so it can
-    renew the lease and fence its final write. Both unset - no row exists
-    (a Scheduler-fired job) or the log could not be reached; the job runs
-    exactly as it did before claims existed."""
+    renew the lease and fence its final write. Both unset - the log could
+    not be reached; the job runs exactly as it did before claims existed."""
 
     __slots__ = ("row_id", "skip", "token")
 
@@ -464,17 +464,21 @@ class LineupProvider:
                 labels = self._with_actor(context.message.labels, task_name)
                 job_type = "Scheduler" if labels.get("schedule_id") else "Task"
                 request_id, triggered_by = self._context_from(labels)
-                # Claim the row before running (see _claim_for_run). A
-                # Scheduler-fired run never went through enqueue() (cron
-                # dispatch is TaskIQ's own internal scheduler loop, not
-                # something this module wraps at all) — so there is no
-                # Queued row to claim; the job simply runs, and
-                # _log_job_finished's own fallback insert (below) is what
-                # creates the row, exactly as this file always did before
-                # Queued tracking existed. A row that is already
-                # Running/finished means another process has the job (the
-                # reaper, or a duplicate delivery): this one must not run it.
-                claim = await self._claim_for_run(task_id=context.message.task_id, started_at=started_at)
+                # Claim the row before running, or add it for a run the
+                # scheduler started (see _claim_for_run). A row that is
+                # already Running/finished means another process has the job
+                # (the reaper, or a duplicate delivery): this one must not
+                # run it.
+                claim = await self._claim_for_run(
+                    task_id=context.message.task_id,
+                    task_name=task_name,
+                    queue=queue,
+                    job_type=job_type,
+                    queued_by=plugin,
+                    started_at=started_at,
+                    request_id=request_id,
+                    triggered_by=triggered_by,
+                )
                 if claim.skip:
                     logger.warning(
                         f"skipping {task_name} (task_id={context.message.task_id}): "
@@ -551,12 +555,12 @@ class LineupProvider:
     # so the Execution Log shows one job's whole life as one row
     # transitioning states, not three disconnected entries.
     #
-    # Deliberately NOT covering every dispatch path: a Scheduler-fired
-    # cron job never goes through enqueue()/enqueue_by_path() at all (it
-    # fires via TaskIQ's own internal scheduler loop), so it never gets a
-    # Queued row — _log_job_finished's fallback INSERT below is exactly
-    # today's original single-write-at-the-end behavior, preserved
-    # unchanged for that case. The in-process fallback (no lineup
+    # A Scheduler-fired cron job never goes through enqueue()/
+    # enqueue_by_path() at all (it fires via TaskIQ's own internal
+    # scheduler loop), so it never gets a Queued row: _claim_for_run adds
+    # its row, as Running, when it starts. Such a row has no payload. If the
+    # worker dies it is marked failed (_fail_abandoned_runs), not run again:
+    # the next scheduled run does the work. The in-process fallback (no lineup
     # installed) is untouched too — relay's own enqueue() fallback writes
     # `_job_log` itself, independently of this file, and a job there runs
     # essentially instantly (asyncio.create_task, no real queue), so
@@ -581,7 +585,18 @@ class LineupProvider:
         except Exception as exc:
             logger.error(f"failed to write Queued _job_log row for {row['task_name']}: {exc}")
 
-    async def _claim_for_run(self, *, task_id: str, started_at: datetime) -> _Claim:
+    async def _claim_for_run(
+        self,
+        *,
+        task_id: str,
+        task_name: str,
+        queue: str,
+        job_type: str,
+        queued_by: str | None,
+        started_at: datetime,
+        request_id: str | None = None,
+        triggered_by: str | None = None,
+    ) -> _Claim:
         """The worker-side start of a job: claim the job's `_job_log` row
         before running it, in ONE statement.
 
@@ -594,9 +609,10 @@ class LineupProvider:
         is still running from one whose worker died.
 
         No row at all (a Scheduler-fired job never went through enqueue(),
-        or the Queued insert failed) means there is nothing to claim: the
-        job runs as it always did. A database error here is logged and also
-        lets the job run - the log must never decide whether work happens.
+        or the Queued insert failed): one is added here, already claimed, so
+        that a job whose worker dies does not vanish. A database error here is
+        logged and lets the job run - the log must never decide whether work
+        happens.
         """
         token = uuid.uuid4().hex
         lease_until = arc.tz.add(seconds=_JOB_LEASE_SECONDS, base=started_at)
@@ -619,10 +635,31 @@ class LineupProvider:
                 already_logged = await conn.fetchval(
                     'SELECT 1 FROM "_job_log" WHERE task_id = $1 LIMIT 1', task_id
                 )
+                if already_logged is not None:
+                    return _Claim(skip=True)
+                row = await arc.pgdb.insert(
+                    "_job_log",
+                    {
+                        "task_id": task_id,
+                        "task_name": task_name,
+                        "queue": queue,
+                        "executor": "lineup",
+                        "job_type": job_type,
+                        "queued_by": queued_by,
+                        "status": "Running",
+                        "started_at": started_at,
+                        "claimed_by": self._worker_id,
+                        "claim_token": token,
+                        "lease_expires_at": lease_until,
+                        "request_id": request_id,
+                        "triggered_by": triggered_by,
+                    },
+                    conn=conn,
+                )
+                return _Claim(row_id=row["id"], token=token)
         except Exception as exc:
             logger.error(f"failed to claim _job_log row for task_id {task_id}: {exc}")
             return _Claim()
-        return _Claim(skip=already_logged is not None)
 
     def _start_heartbeat(self, claim: _Claim) -> asyncio.Task | None:
         if claim.token is None:
@@ -690,10 +727,8 @@ class LineupProvider:
                     task_id,
                 )
             if result.endswith(" 0"):
-                # No Queued row to update (a Scheduler-fired job, per this
-                # method's own docstring above) — fall back to a plain
-                # insert, exactly this file's original, single-write
-                # behavior.
+                # No row to update: the database could not be reached when
+                # the job started (_claim_for_run). Add it now.
                 await arc.pgdb.insert(
                     "_job_log",
                     {
@@ -811,6 +846,16 @@ class LineupProvider:
         plain function. Used by relay's enqueue() upgrade path (docs/
         arc.MD §3.11/§3.14) to decide whether a call can go durable."""
         return fn in self._tasks.values()
+
+    def registered(self, task_name: str) -> Any | None:
+        """The declared task of that name (as scheduled_tasks() lists it), for arc.relay.enqueue(). None if there is none."""
+        return self._tasks.get(task_name)
+
+    @staticmethod
+    def original(fn: Any) -> Any:
+        """The function a plugin wrote, for a declared task; anything else is returned as it is. The task itself can
+        only be called by a worker."""
+        return getattr(getattr(fn, "original_func", None), _ORIGINAL_FN_ATTR, fn)
 
     async def enqueue(self, fn: Any, *args: Any, **kwargs: Any) -> None:
         """`fn` must already be `@arc.lineup.task(...)`-decorated — a plain
@@ -1008,7 +1053,16 @@ class LineupProvider:
             queued_by = module_path.split(".")[0] if module_path else None
             labels = self._with_actor(context.message.labels, task_name)
             request_id, triggered_by = self._context_from(labels)
-            claim = await self._claim_for_run(task_id=context.message.task_id, started_at=started_at)
+            claim = await self._claim_for_run(
+                task_id=context.message.task_id,
+                task_name=task_name,
+                queue=queue,
+                job_type="Task",
+                queued_by=queued_by,
+                started_at=started_at,
+                request_id=request_id,
+                triggered_by=triggered_by,
+            )
             if claim.skip:
                 logger.warning(
                     f"skipping {task_name} (task_id={context.message.task_id}): "
@@ -1160,6 +1214,8 @@ class LineupProvider:
         while True:
             await asyncio.sleep(_REAP_INTERVAL_SECONDS)
             try:
+                # First: the other one waits for every job it runs.
+                await self._fail_abandoned_runs()
                 await self._reap_and_run_stale()
             except asyncio.CancelledError:
                 raise
@@ -1175,6 +1231,26 @@ class LineupProvider:
         except (TypeError, ValueError, KeyError):
             return float(_DEFAULT_REQUEUE_GRACE_SECONDS)
         return value if value >= 0 else float(_DEFAULT_REQUEUE_GRACE_SECONDS)
+
+    async def _fail_abandoned_runs(self) -> int:
+        """Marks runs failed whose worker died (killed, crashed, power cut): "Running", with a lease nobody renews
+        any more, and no payload to run them from, which is every run the scheduler started. They are not run
+        again: the next scheduled run does the work, or someone starts one by hand.
+
+        `finished_at` is the last sign of life; how long it really ran is not known. The claim token stays: a worker that was only cut off from the
+        database, not dead, then still records how the job really ended."""
+        async with arc.pgdb.acquire() as conn:
+            failed = await conn.fetch(
+                "UPDATE \"_job_log\" SET status = 'failed', error = $1, "
+                "finished_at = GREATEST(started_at, lease_expires_at - $2::interval) "
+                "WHERE id IN (SELECT id FROM \"_job_log\" WHERE executor = 'lineup' AND payload IS NULL "
+                "AND status = 'Running' AND lease_expires_at < now() FOR UPDATE SKIP LOCKED) RETURNING id, task_name",
+                WORKER_DIED,
+                timedelta(seconds=_JOB_LEASE_SECONDS),
+            )
+        for row in failed:
+            logger.error(f"job {row['id']} ({row['task_name']}) marked failed: {WORKER_DIED}")
+        return len(failed)
 
     async def _reap_and_run_stale(self, limit: int | None = None) -> int:
         """Claims lineup-owned jobs (`executor='lineup'`) abandoned by a
@@ -1205,9 +1281,9 @@ class LineupProvider:
         the chance to.
 
         Only touches `executor='lineup', payload IS NOT NULL` rows — a
-        Scheduler-fired job (never went through enqueue() at all) or a
-        pre-durability legacy row has no payload to run from and is left
-        alone; relay runs the equivalent reaper for its own `executor=
+        Scheduler-fired job (never went through enqueue() at all) has no
+        payload to run from and is only marked failed, by
+        _fail_abandoned_runs; relay runs the equivalent reaper for its own `executor=
         'relay'` rows (relay/background_jobs.py's _reap_stale_jobs).
 
         One fresh `claim_token` for the WHOLE batch this pass claims, not
@@ -1318,15 +1394,13 @@ class LineupProvider:
         claimed the row and logs its outcome itself, so it runs the ORIGINAL function. That is looked up in
         this process's own task registry first (by the row's task name: it does not depend on how the
         module was imported), then, for a task this process did not register, through the module path."""
-        original = getattr(getattr(self._tasks.get(task_name), "original_func", None), _ORIGINAL_FN_ATTR, None)
-        if original is not None:
-            return original
+        if task_name in self._tasks:
+            return self.original(self._tasks[task_name])
         module = importlib.import_module(module_path)
         target: Any = module
         for part in qualname.split("."):
             target = getattr(target, part)
-        inner = getattr(getattr(target, "original_func", None), _ORIGINAL_FN_ATTR, None)
-        return inner if inner is not None else target
+        return self.original(target)
 
     async def _run_claimed_row(self, row: Any) -> None:
         payload = row["payload"] or {}
