@@ -533,7 +533,7 @@ class LineupProvider:
         return decorator
 
     # ------------------------------------------------------------------ #
-    # _job_log lifecycle — Queued -> Running -> success/failed. `_job_log`
+    # _job_log lifecycle — Queued -> Running -> success/failed/cancelled. `_job_log`
     # is owned by `relay` (docs/arc.MD §3.11/§3.15) — lineup just writes
     # into it, the same way any plugin can touch a table it doesn't own
     # without needing to own its schema (ownership only matters for

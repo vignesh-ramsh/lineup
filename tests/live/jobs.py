@@ -55,5 +55,14 @@ async def main(check):
         got = await orders("Jkill")
         check("worker killed in the middle of a job: nothing half saved", got == [], got)
 
+    # a scheduled job has no row until it ends, so its only record is this one
+    now = arc.tz.utcnow()
+    await arc.lineup._log_job_finished(
+        task_id="cut-off", task_name="trial.nightly", queue="default", job_type="Scheduler", queued_by="trial",
+        status="cancelled", error="job was cancelled", started_at=now, finished_at=now,
+    )  # fmt: skip
+    got = await arc.pgdb.fetch("SELECT status, job_type FROM _job_log WHERE task_id = 'cut-off'")
+    check("a scheduled job that is cancelled is recorded", got == [{"status": "cancelled", "job_type": "Scheduler"}], got)
+
 
 run_checks(main)
