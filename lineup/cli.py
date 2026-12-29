@@ -63,6 +63,7 @@ def _url_from_disk() -> str:
         )
         raise typer.Exit(code=1)
     mgr = SettingsManager(root / ".arc")
+    mgr.declare(URL_KEY, secret=True, type=str)  # a project that takes its secrets from the environment has no row for it
     url = mgr.get(URL_KEY, reveal=True)
     if url is None:
         err_console.print(

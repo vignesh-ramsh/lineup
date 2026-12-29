@@ -159,11 +159,29 @@ async def later(check):
         check("until then it waits, and says why", got == ("Queued", "not yet", ["try0"], True), (got, pause))
 
 
+async def imported_again(check):
+    """A task whose file was imported by hand is registered a second time, under a name no worker knows."""
+    from trial.tasks.nightly import nightly
+
+    before = await arc.pgdb.fetch_val("SELECT count(*) FROM trialnote")
+    await arc.relay.enqueue(nightly)
+    await arc.relay.wait_for_enqueued()
+    name = "<direct>.nightly"
+    with worker():
+        await asyncio.sleep(2)
+        await arc.pgdb.execute("UPDATE _job_log SET queued_at = queued_at - interval '10 min' WHERE task_name = $1", name)
+        find = lambda: arc.pgdb.fetch("SELECT status, error FROM _job_log WHERE task_name = $1", name)  # noqa: E731
+        found = await until(find, lambda rows: rows[0]["status"] in ENDED)
+    got = [(one["status"], one["error"]) for one in found], await arc.pgdb.fetch_val("SELECT count(*) FROM trialnote") - before
+    check("a task imported by hand runs when it is sent again", got == ([("success", None)], 1), got)
+
+
 async def main(check):
     await stopped(check)
     await died(check)
     await waiting(check)
     await later(check)
+    await imported_again(check)
 
 
 run_checks(main)

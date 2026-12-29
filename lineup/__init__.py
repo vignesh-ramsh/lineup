@@ -114,6 +114,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import inspect
 import logging
 import sys
 import uuid
@@ -128,6 +129,48 @@ from taskiq import Context, TaskiqDepends
 from taskiq_redis import ListQueueBroker
 
 import arc
+
+
+def _refuse_sync(fn: Any) -> None:
+    """A job is awaited. A plain `def` would do its work first, holding up every other job of the worker, and then be
+    recorded as failed, with everything it wrote undone. (A lambda is refused, or not, by whoever asked.)"""
+    if inspect.isfunction(fn) and fn.__name__ != "<lambda>" and not inspect.iscoroutinefunction(inspect.unwrap(fn)):
+        raise TypeError(f"'{fn.__module__}.{fn.__qualname__}' can't be a job: write it as `async def`.")
+
+
+#: The five parts of a cron expression and the numbers each can have.
+_CRON_PARTS = (("minute", 0, 59), ("hour", 0, 23), ("day of the month", 1, 31), ("month", 1, 12), ("day of the week", 0, 6))
+
+
+def _check_cron(cron: str) -> None:
+    """Raises ValueError for a part that can never match. pycron takes any text and just never says "now"."""
+    parts = cron.split(" ")
+    if len(parts) != len(_CRON_PARTS):
+        raise ValueError("it needs five parts with one space between them: minute hour day month weekday")
+    for text, (name, low, high) in zip(parts, _CRON_PARTS):
+
+        def number(word: str) -> int:
+            word = word.strip().lower()
+            for days in (pycron.DAY_NAMES, pycron.DAY_ABBRS) if name == "day of the week" else ():
+                if word in days:
+                    return days.index(word)
+            if not (word.isascii() and word.isdigit()) or not low <= int(word) <= high:
+                sunday = " (0 is Sunday)" if name == "day of the week" else ""
+                raise ValueError(f"{word!r} is no {name}: use {low} to {high}{sunday}")
+            return int(word)
+
+        for one in text.split(","):
+            span, slash, step = one.partition("/")
+            first, dash, last = span.partition("-")
+            if slash and not (step.isascii() and step.isdigit() and int(step)):
+                raise ValueError(f"{one!r}: the step after '/' must be a number, 1 or more")
+            if slash and span != "*" and not dash:
+                raise ValueError(f"{one!r}: write a range before '/', such as {span}-{high}/{step}")
+            if span == "*":
+                continue
+            start = number(first)
+            if dash and number(last) < start and (slash or name != "day of the week"):
+                raise ValueError(f"{one!r}: the {name} it starts with is after the one it ends with")
 
 
 def _local_cron_offset() -> str | timedelta:
@@ -205,6 +248,10 @@ _PUT_BACK = (
 )
 # A job that is cut off because its process is told to stop goes back too, but that is not the job's fault: not counted.
 _HAND_BACK = "status = 'Queued', error = NULL, lease_expires_at = now(), claim_token = NULL"
+# For a job queued with forget_args=True (arc.relay.enqueue): once it has succeeded ($1 is how it ended), the row no
+# longer holds what it was given.
+_FORGET_ARGS = "payload = CASE WHEN $1::varchar = 'success' AND payload ? 'forget_args' THEN payload - 'args' - 'kwargs' ELSE payload END"
+
 # arc.relay.RetryLater: back in the queue, but not to be taken before the next of its pauses ($2) is over. No row when
 # they are used up. How many were used is counted in the payload.
 _RETRIES = "COALESCE((payload->>'retries')::int, 0)"
@@ -277,9 +324,11 @@ class CronValueError(ValueError):
 
 
 class LineupProvider:
-    def __init__(self, kernel: Any, redis_url: str) -> None:
+    def __init__(self, kernel: Any, redis_url: str, key_prefix: str = "") -> None:
         self._kernel = kernel
         self._redis_url = redis_url
+        #: What this project's queues start with in Redis: redix's prefix (two projects may share a server), then ours.
+        self._queue_prefix = f"{key_prefix}{QUEUE_PREFIX}"
         self._brokers: dict[str, ListQueueBroker] = {}
         self._tasks: dict[str, Any] = {}
         # task name -> its own time limit from `@arc.relay.task(timeout=...)` (0 = unlimited)
@@ -336,7 +385,7 @@ class LineupProvider:
     # ------------------------------------------------------------------ #
     def _broker_for(self, queue: str) -> ListQueueBroker:
         if queue not in self._brokers:
-            broker = ListQueueBroker(url=self._redis_url, queue_name=f"{QUEUE_PREFIX}{queue}")
+            broker = ListQueueBroker(url=self._redis_url, queue_name=f"{self._queue_prefix}{queue}")
             self._brokers[queue] = broker
             self._register_dispatch_task(broker, queue)
         return self._brokers[queue]
@@ -466,6 +515,7 @@ class LineupProvider:
             task_name = f"{plugin}.{fn.__name__}"
             if task_name in self._tasks:
                 raise RuntimeError(f"lineup task '{task_name}' is already registered.")
+            _refuse_sync(fn)
             if timeout is not None:
                 if timeout < 0:
                     raise ValueError(f"lineup task '{task_name}': timeout must be 0 or more seconds, got {timeout!r}")
@@ -480,6 +530,7 @@ class LineupProvider:
             labels: dict[str, Any] = {}
             if cron is not None:
                 try:
+                    _check_cron(cron)
                     pycron.is_now(cron, arc.tz.utcnow())
                 except ValueError as exc:
                     raise CronValueError(
@@ -814,7 +865,7 @@ class LineupProvider:
                 async with arc.pgdb.acquire() as conn:
                     updated = await conn.fetchval(
                         'UPDATE "_job_log" SET status = $1, error = $2, finished_at = $3, '
-                        "duration_ms = $4 WHERE task_id = $5 AND claim_token = $6 RETURNING id",
+                        f"duration_ms = $4, {_FORGET_ARGS} WHERE task_id = $5 AND claim_token = $6 RETURNING id",
                         status,
                         error,
                         finished_at,
@@ -831,7 +882,7 @@ class LineupProvider:
             async with arc.pgdb.acquire() as conn:
                 result = await conn.execute(
                     'UPDATE "_job_log" SET status = $1, error = $2, started_at = $3, '
-                    'finished_at = $4, duration_ms = $5 WHERE task_id = $6',
+                    f"finished_at = $4, duration_ms = $5, {_FORGET_ARGS} WHERE task_id = $6",
                     status,
                     error,
                     started_at,
@@ -986,7 +1037,9 @@ class LineupProvider:
             )
         await self.dispatch_job(self.prepare_job(fn, args, kwargs))
 
-    def prepare_job(self, fn: Any, args: tuple, kwargs: dict, *, queue: str = DEFAULT_QUEUE) -> PreparedJob:
+    def prepare_job(
+        self, fn: Any, args: tuple, kwargs: dict, *, queue: str = DEFAULT_QUEUE, forget_args: bool = False
+    ) -> PreparedJob:
         """Everything about a job that is decided when it is queued: its `_job_log` row and the message that
         will wake a worker. Neither is written or sent yet; dispatch_job() does that.
 
@@ -1024,6 +1077,8 @@ class LineupProvider:
                 else None
             ),
         }
+        if forget_args and row["payload"] is not None:
+            row["payload"]["forget_args"] = True
         return PreparedJob(row, queue, kick)
 
     def _message(
@@ -1085,6 +1140,7 @@ class LineupProvider:
         the EXACT SAME object at its own declared module + qualname (a
         name that was reassigned after definition, or a decorator that
         wrapped it without `functools.wraps`)."""
+        _refuse_sync(fn)
         name = getattr(fn, "__name__", None)
         qualname = getattr(fn, "__qualname__", None)
         module_path = getattr(fn, "__module__", None)
@@ -1205,6 +1261,7 @@ class LineupProvider:
                 target: Any = module
                 for part in qualname.split("."):
                     target = getattr(target, part)
+                target = self.original(target)  # a declared task this worker does not know by the name it was queued under
                 with self._bind_context(labels):
                     await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
 
@@ -1375,9 +1432,8 @@ class LineupProvider:
     # waits its turn in Redis. Running it elsewhere then would go past the limits its queue is there for, and load
     # the web servers with it.
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _announced_key(queue: str) -> str:
-        return f"{QUEUE_PREFIX}worker_of:{queue}"
+    def _announced_key(self, queue: str) -> str:
+        return f"{self._queue_prefix}worker_of:{queue}"
 
     async def announce(self, queues: list[str]) -> None:
         """Says in Redis that a worker takes jobs from these queues. Repeated every ANNOUNCE_SECONDS."""
@@ -1635,7 +1691,7 @@ def register(kernel: Any) -> None:
 
     declare_sharing_settings(kernel)  # lineup_share_idle_workers, lineup_strict_queues
     redix = kernel.get("redix")
-    provider = LineupProvider(kernel, redis_url=redix.url)
+    provider = LineupProvider(kernel, redis_url=redix.url, key_prefix=redix.key_prefix)
     # pgdb: needed to write into relay's own `_job_log` table (§3.11/
     # §3.15) whenever a task actually runs — not for durable dispatch
     # itself, which only ever needs redix. Declared as a hard requirement
