@@ -122,6 +122,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import pycron
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from taskiq import Context, TaskiqDepends
 from taskiq_redis import ListQueueBroker
 
@@ -174,6 +176,50 @@ _ORIGINAL_FN_ATTR = "_arc_original_fn"
 _LEASE_RENEW_INTERVAL_SECONDS = _JOB_LEASE_SECONDS / 3
 _REAP_INTERVAL_SECONDS = 15
 WORKER_DIED = "The worker stopped before the job finished."
+# A job whose process died this many times before it finished is not started again:
+# it may be the job itself that brings the process down.
+_MAX_CUT_OFF = 3
+GIVEN_UP = f"Given up after {_MAX_CUT_OFF} tries: each time the process died before the job finished."
+# How long a worker that is told to stop lets its running jobs finish. What still runs then goes back into its queue.
+# Well below the 25 s after which `arc run` kills it (arc/supervision.py; systemd and launchd: 30 s).
+STOP_GRACE_SECONDS = 15.0
+# A worker says every so often in Redis which queues it takes jobs from. While that is fresh, the jobs of those queues
+# are left to the workers. It outlives a restart of the only worker, and ends soon after a worker that died.
+ANNOUNCE_SECONDS = 15.0
+_ANNOUNCED_FOR_SECONDS = 60
+# How many jobs one pass sends to their queue again, and how many waiting messages it reads to find how old they are.
+_RESEND_BATCH = 500
+_LOOK_AT_MESSAGES = 20
+
+# The next two are the same as relay's (relay/background_jobs.py), which does this for the jobs it runs itself; lineup
+# does not import relay. What becomes of a job whose process died, as the SET part of an UPDATE of "_job_log": back in
+# the queue, ready at once (a lease that has ended), or failed after too many. $1 is GIVEN_UP. How often is counted in
+# the payload.
+_CUT_OFF_COUNT = "COALESCE((payload->>'cut_off')::int, 0) + 1"
+_PUT_BACK = (
+    f"status = CASE WHEN {_CUT_OFF_COUNT} >= {_MAX_CUT_OFF} THEN 'failed' ELSE 'Queued' END, "
+    f"error = CASE WHEN {_CUT_OFF_COUNT} >= {_MAX_CUT_OFF} THEN $1 END, "
+    f"finished_at = CASE WHEN {_CUT_OFF_COUNT} >= {_MAX_CUT_OFF} THEN now() END, "
+    "lease_expires_at = now(), claim_token = NULL, "
+    f"payload = jsonb_set(payload, '{{cut_off}}', to_jsonb({_CUT_OFF_COUNT}))"
+)
+# A job that is cut off because its process is told to stop goes back too, but that is not the job's fault: not counted.
+_HAND_BACK = "status = 'Queued', error = NULL, lease_expires_at = now(), claim_token = NULL"
+# arc.relay.RetryLater: back in the queue, but not to be taken before the next of its pauses ($2) is over. No row when
+# they are used up. How many were used is counted in the payload.
+_RETRIES = "COALESCE((payload->>'retries')::int, 0)"
+_RETRY_LATER = (
+    "UPDATE \"_job_log\" SET status = 'Queued', error = $1, claim_token = NULL, "
+    f"lease_expires_at = now() + make_interval(secs => ($2::float8[])[{_RETRIES} + 1]), "
+    f"payload = jsonb_set(payload, '{{retries}}', to_jsonb({_RETRIES} + 1)) "
+    f"WHERE id = $3 AND claim_token = $4 AND payload IS NOT NULL AND {_RETRIES} < cardinality($2::float8[]) "
+    "RETURNING lease_expires_at"
+)
+# Which jobs a pass looks at: put back in the queue (above) and due, or queued before $1 without having been started.
+_LEFT_WAITING = (
+    "executor = 'lineup' AND payload IS NOT NULL AND status = 'Queued' "
+    "AND (lease_expires_at < now() OR (lease_expires_at IS NULL AND (queued_at IS NULL OR queued_at < $1)))"
+)
 # Setting: how long a job may sit in "Queued" before the reaper treats it as
 # undelivered. A job waiting its turn in the Redis list (every worker busy)
 # is NOT abandoned, and a reaper that took it after a few seconds ran it a
@@ -257,6 +303,7 @@ class LineupProvider:
         # the reaper poll task started/stopped by open()/close().
         self._worker_id = f"lineup-{uuid.uuid4().hex[:12]}"
         self._reap_task: asyncio.Task | None = None
+        self._running: set[asyncio.Task] = set()  # the jobs this process is running now (_execute)
         # Lifecycle: open() starts every broker that exists at that moment,
         # but brokers are created LAZILY (_broker_for) — an ad hoc enqueue
         # to a brand-new queue name after startup creates one that open()
@@ -485,47 +532,27 @@ class LineupProvider:
                         f"already claimed or finished by another process"
                     )
                     return None
-                heartbeat = self._start_heartbeat(claim)
-                status, error = "success", None
-                try:
+
+                async def run() -> Any:
                     # The job runs with the same call context the process
                     # that queued it had — so arc.relay.context() inside a
                     # durable job answers "which request, which user" just
                     # like it does in the process that enqueued it.
                     with self._bind_context(labels):
                         return await self._run_with_deadline(task_name, lambda: fn(*args, **kwargs))
-                except asyncio.CancelledError:
-                    # See the identical branch in _register_dispatch_task's
-                    # own _dispatch above for the full reasoning — this is
-                    # the SAME bug, in the OTHER dispatch wrapper (the one
-                    # @arc.relay.task(...)/@arc.lineup.task(...)-declared
-                    # jobs actually run through, arguably the more common
-                    # path of the two). CancelledError is a BaseException;
-                    # `except Exception` below never sees it, so `status`
-                    # would otherwise stay "success" for a job a worker
-                    # shutdown or timeout cut off mid-flight.
-                    status, error = "cancelled", "job was cancelled (worker shutdown or timeout)"
-                    raise
-                except Exception as exc:
-                    status, error = "failed", f"{type(exc).__name__}: {exc}"
-                    arc.errors.capture(exc, source="lineup", job=task_name, queue=queue, kind=job_type)
-                    raise
-                finally:
-                    await self._stop_heartbeat(heartbeat)
-                    await self._log_job_finished(
-                        task_id=context.message.task_id,
-                        task_name=task_name,
-                        queue=queue,
-                        job_type=job_type,
-                        queued_by=plugin,
-                        status=status,
-                        error=error,
-                        started_at=started_at,
-                        finished_at=arc.tz.utcnow(),
-                        request_id=request_id,
-                        triggered_by=triggered_by,
-                        claim_token=claim.token,
-                    )
+
+                return await self._execute(
+                    claim,
+                    run,
+                    task_id=context.message.task_id,
+                    task_name=task_name,
+                    queue=queue,
+                    job_type=job_type,
+                    queued_by=plugin,
+                    started_at=started_at,
+                    request_id=request_id,
+                    triggered_by=triggered_by,
+                )
 
             setattr(wrapped, _ORIGINAL_FN_ATTR, fn)
             broker = self._broker_for(queue)
@@ -620,7 +647,7 @@ class LineupProvider:
             async with arc.pgdb.acquire() as conn:
                 row_id = await conn.fetchval(
                     'UPDATE "_job_log" SET status = $1, claimed_by = $2, claim_token = $3, '
-                    "lease_expires_at = $4, started_at = $5 "
+                    "lease_expires_at = $4, started_at = $5, error = NULL "
                     "WHERE task_id = $6 AND status = $7 RETURNING id",
                     "Running",
                     self._worker_id,
@@ -674,6 +701,91 @@ class LineupProvider:
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat
 
+    async def _execute(self, claim: _Claim, run: Callable[[], Awaitable[Any]], *, kind: str | None = None, **about: Any) -> Any:
+        """Runs a job this process has claimed, and records on its row how it ended:
+
+          * it returned, or it raised: `success`, or `failed` with the error, which is raised again;
+          * it raised arc.relay.RetryLater and has a pause left: back in its queue until that is over;
+          * this process is stopping and cancelled it: back in its queue, for another worker or this one once it is
+            back. Without a payload to run it from (a run the scheduler started): `cancelled`.
+
+        `about` is what _log_job_finished() writes besides the outcome."""
+        me = asyncio.current_task()
+        self._running.add(me)
+        heartbeat = self._start_heartbeat(claim)
+        result, ended_by = None, None
+        try:
+            result = await run()
+        except BaseException as exc:  # noqa: BLE001 - raised again below, once the row says how it ended
+            ended_by = exc
+        finally:
+            self._running.discard(me)  # from here on stop_jobs() must not cancel it: the job itself is over
+        await self._stop_heartbeat(heartbeat)
+        if ended_by is None:
+            await self._log_job_finished(status="success", error=None, claim_token=claim.token, **about)
+            return result
+        if isinstance(ended_by, asyncio.CancelledError):
+            # cancelling(): somebody stopped this job. A job can also raise the error itself, by waiting for
+            # something that was cancelled; run again it would only do the same.
+            if not (me.cancelling() and await self._hand_back(claim)):
+                await self._log_job_finished(
+                    status="cancelled", error="job was cancelled (worker shutdown)", claim_token=claim.token, **about
+                )
+        elif getattr(ended_by, "retry_after", None) and await self._retry_later(claim, ended_by, about["task_name"]):
+            return None  # it runs again later; nothing has failed yet
+        else:
+            arc.errors.capture(
+                ended_by, source="lineup", job=about["task_name"], queue=about["queue"], kind=kind or about["job_type"]
+            )
+            await self._log_job_finished(
+                status="failed", error=f"{type(ended_by).__name__}: {ended_by}", claim_token=claim.token, **about
+            )
+        raise ended_by
+
+    async def _hand_back(self, claim: _Claim) -> bool:
+        """Puts a job this process may not finish back into its queue. False when it can't be run again."""
+        if claim.token is None:
+            return False
+        try:
+            async with arc.pgdb.acquire() as conn:
+                row_id = await conn.fetchval(
+                    f'UPDATE "_job_log" SET {_HAND_BACK} WHERE id = $1 AND claim_token = $2 AND payload IS NOT NULL RETURNING id',
+                    claim.row_id,
+                    claim.token,
+                )
+        except Exception as exc:  # noqa: BLE001 - the row still says Running; it is put back when its lease ends
+            logger.error(f"could not put job {claim.row_id} back in its queue: {exc}")
+            return True
+        return row_id is not None
+
+    async def _retry_later(self, claim: _Claim, asked: BaseException, task_name: str) -> bool:
+        """Puts the job back until its next pause is over. False when it has none left, or can't be run again."""
+        if claim.token is None:
+            return False
+        try:
+            async with arc.pgdb.acquire() as conn:
+                again_at = await conn.fetchval(_RETRY_LATER, str(asked), list(asked.retry_after), claim.row_id, claim.token)
+        except Exception as exc:  # noqa: BLE001 - then it is recorded as failed
+            logger.error(f"could not put job {claim.row_id} back for later: {exc}")
+            return False
+        if again_at is not None:
+            logger.warning(f"{task_name} runs again at {again_at:%H:%M:%S} UTC: {asked}")
+        return again_at is not None
+
+    async def stop_jobs(self, grace: float) -> None:
+        """For a worker that is told to stop: waits at most `grace` seconds for the running jobs to end, then cancels
+        the rest, each of which goes back into its queue (_execute)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
+        while self._running and (left := deadline - loop.time()) > 0:
+            await asyncio.wait(set(self._running), timeout=left)
+        late = set(self._running)
+        if late:
+            logger.warning(f"{len(late)} job(s) did not finish within {grace:g}s of the stop: they go back into their queue")
+            for job in late:
+                job.cancel()
+            await asyncio.wait(late, timeout=5)
+
     async def _log_job_finished(
         self,
         *,
@@ -685,7 +797,7 @@ class LineupProvider:
         status: str,
         error: str | None,
         started_at: datetime,
-        finished_at: datetime,
+        finished_at: datetime | None = None,
         request_id: str | None = None,
         triggered_by: str | None = None,
         claim_token: str | None = None,
@@ -695,6 +807,7 @@ class LineupProvider:
         that token. If the lease lapsed and the reaper took the job over,
         this worker's result must not overwrite the one now running, and the
         fallback insert below must not add a second row for the job."""
+        finished_at = finished_at or arc.tz.utcnow()
         duration_ms = int((finished_at - started_at).total_seconds() * 1000)
         try:
             if claim_token is not None:
@@ -890,30 +1003,11 @@ class LineupProvider:
         task_id = str(uuid.uuid4())
         if self.is_task(fn):
             queue = self._task_queue.get(fn.task_name, DEFAULT_QUEUE)
-            task_name, reference, make_kicker = fn.task_name, self._task_paths.get(fn.task_name), fn.kicker
-            message_args, message_kwargs = args, kwargs
+            task_name, reference = fn.task_name, self._task_paths.get(fn.task_name)
         else:
-            reference = module_path, qualname = self.check_resolvable(fn)
-            self._broker_for(queue)  # ensures the dispatch task below actually exists
-            task_name, make_kicker = f"{module_path}.{qualname}", self._dispatch_tasks[queue].kicker
-            message_args, message_kwargs = (module_path, qualname, list(args), kwargs), {}
-
-        async def kick() -> None:
-            kicker = make_kicker().with_task_id(task_id)
-            # .with_labels(...) rather than a plain .kiq(): this is
-            # TaskIQ's own supported way to attach PER-KICK labels (the same
-            # mechanism its scheduler uses to stamp schedule_id), as opposed
-            # to the STATIC labels declared once at broker.task() time.
-            if labels:
-                kicker = kicker.with_labels(**labels)
-            try:
-                await kicker.kiq(*message_args, **message_kwargs)
-            except Exception as exc:  # noqa: BLE001 - the row is already durable; see docstring above
-                logger.warning(
-                    f"lineup kick failed for {task_name} (task_id={task_id}): {exc} — "
-                    f"job remains durably queued, the reaper will pick it up"
-                )
-
+            reference = self.check_resolvable(fn)
+            task_name = ".".join(reference)
+        kick = self._message(task_id, task_name, queue, reference, args, kwargs, labels)
         row = {
             "task_id": task_id,
             "task_name": task_name,
@@ -931,6 +1025,36 @@ class LineupProvider:
             ),
         }
         return PreparedJob(row, queue, kick)
+
+    def _message(
+        self, task_id: str, task_name: str, queue: str, reference: tuple[str, str] | None, args: Any, kwargs: dict, labels: dict
+    ) -> Callable[[], Awaitable[None]]:
+        """What sends the message that makes a worker of the queue run the job. A declared task has a message of its
+        own; any other function goes through the queue's generic one, by its module and name."""
+        if task_name in self._tasks and reference in (None, self._task_paths.get(task_name)):
+            make_kicker, message_args, message_kwargs = self._tasks[task_name].kicker, args, kwargs
+        else:
+            self._broker_for(queue)  # ensures the dispatch task below actually exists
+            make_kicker = self._dispatch_tasks[queue].kicker
+            message_args, message_kwargs = (*reference, list(args), kwargs), {}
+
+        async def kick() -> None:
+            kicker = make_kicker().with_task_id(task_id)
+            # .with_labels(...) rather than a plain .kiq(): this is
+            # TaskIQ's own supported way to attach PER-KICK labels (the same
+            # mechanism its scheduler uses to stamp schedule_id), as opposed
+            # to the STATIC labels declared once at broker.task() time.
+            if labels:
+                kicker = kicker.with_labels(**labels)
+            try:
+                await kicker.kiq(*message_args, **message_kwargs)
+            except Exception as exc:  # noqa: BLE001 - the row is already durable; see docstring above
+                logger.warning(
+                    f"lineup kick failed for {task_name} (task_id={task_id}): {exc} — "
+                    f"job remains durably queued, the reaper will pick it up"
+                )
+
+        return kick
 
     async def dispatch_job(self, job: PreparedJob, *, stored: bool = False) -> None:
         """Saves the job's row, unless the transaction it was queued in already did (`stored`), then wakes a
@@ -1069,9 +1193,8 @@ class LineupProvider:
                     f"already claimed or finished by another process"
                 )
                 return
-            heartbeat = self._start_heartbeat(claim)
-            status, error = "success", None
-            try:
+
+            async def run() -> None:
                 if not self._dispatch_module_allowed(module_path):
                     raise PermissionError(
                         f"refusing to dispatch '{module_path}.{qualname}' — its root module is not "
@@ -1084,41 +1207,19 @@ class LineupProvider:
                     target = getattr(target, part)
                 with self._bind_context(labels):
                     await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
-            except asyncio.CancelledError:
-                # A worker shutting down (SIGTERM, a deploy, `arc lineup
-                # worker` stopping) cancels every in-flight dispatch task —
-                # CancelledError is a BaseException, not an Exception, so
-                # it would otherwise fall straight through the `except
-                # Exception` below and leave `status` at its "success"
-                # default: the job never ran to completion, but _job_log
-                # would say it did, with nothing to ever suggest otherwise.
-                # Recorded here, distinctly from an ordinary failure (this
-                # job may have done partial, unknown work — not the same
-                # claim as "it ran and raised"), and always re-raised:
-                # cancellation must never be swallowed, the caller's own
-                # shutdown/timeout logic depends on it actually propagating.
-                status, error = "cancelled", "job was cancelled (worker shutdown or timeout)"
-                raise
-            except Exception as exc:
-                status, error = "failed", f"{type(exc).__name__}: {exc}"
-                arc.errors.capture(exc, source="lineup", job=task_name, queue=queue, kind="Task")
-                raise
-            finally:
-                await self._stop_heartbeat(heartbeat)
-                await self._log_job_finished(
-                    task_id=context.message.task_id,
-                    task_name=task_name,
-                    queue=queue,
-                    job_type="Task",
-                    queued_by=queued_by,
-                    status=status,
-                    error=error,
-                    started_at=started_at,
-                    finished_at=arc.tz.utcnow(),
-                    request_id=request_id,
-                    triggered_by=triggered_by,
-                    claim_token=claim.token,
-                )
+
+            await self._execute(
+                claim,
+                run,
+                task_id=context.message.task_id,
+                task_name=task_name,
+                queue=queue,
+                job_type="Task",
+                queued_by=queued_by,
+                started_at=started_at,
+                request_id=request_id,
+                triggered_by=triggered_by,
+            )
 
         self._dispatch_tasks[queue] = broker.task(task_name=f"lineup._dispatch.{queue}")(_dispatch)
 
@@ -1252,92 +1353,150 @@ class LineupProvider:
             logger.error(f"job {row['id']} ({row['task_name']}) marked failed: {WORKER_DIED}")
         return len(failed)
 
+    async def _put_back_abandoned(self) -> None:
+        """Jobs whose process died while it ran them ("Running", with a lease nobody renews any more) go back into
+        their queue, or are given up after too many times. A job that is merely slow has a lease that its worker
+        keeps renewing, and is never taken from it. A row with NO lease comes from a worker that predates leases; it
+        is taken only after a long time."""
+        async with arc.pgdb.acquire() as conn:
+            given_up = await conn.fetch(
+                f'WITH ended AS (UPDATE "_job_log" SET {_PUT_BACK} WHERE id IN (SELECT id FROM "_job_log" '
+                "WHERE executor = 'lineup' AND payload IS NOT NULL AND status = 'Running' AND (lease_expires_at < now() "
+                "OR (lease_expires_at IS NULL AND COALESCE(started_at, queued_at, '-infinity') < $2)) "
+                "FOR UPDATE SKIP LOCKED) RETURNING id, task_name, status) SELECT * FROM ended WHERE status = 'failed'",
+                GIVEN_UP,
+                arc.tz.ago(seconds=_LEGACY_RUNNING_GRACE_SECONDS),
+            )
+        for row in given_up:
+            logger.error(f"job {row['id']} ({row['task_name']}) failed: {GIVEN_UP}")
+
+    # ------------------------------------------------------------------ #
+    # Which jobs are really lost. A "Queued" row that is old says little: with every worker busy its message simply
+    # waits its turn in Redis. Running it elsewhere then would go past the limits its queue is there for, and load
+    # the web servers with it.
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _announced_key(queue: str) -> str:
+        return f"{QUEUE_PREFIX}worker_of:{queue}"
+
+    async def announce(self, queues: list[str]) -> None:
+        """Says in Redis that a worker takes jobs from these queues. Repeated every ANNOUNCE_SECONDS."""
+        for queue in queues:
+            async with Redis(connection_pool=self._broker_for(queue).connection_pool) as redis:
+                await redis.set(self._announced_key(queue), self._worker_id, ex=_ANNOUNCED_FOR_SECONDS)
+
+    async def _lost_before(self, queue: str) -> datetime | None:
+        """A job of this queue that was queued before this moment and never started has no message in Redis any more.
+        None: no worker takes jobs from the queue, or Redis does not answer.
+
+        Messages are taken in the order they were sent, so it is enough to see how old the next ones are."""
+        broker = self._broker_for(queue)
+        try:
+            async with Redis(connection_pool=broker.connection_pool) as redis:
+                if not await redis.exists(self._announced_key(queue)):
+                    return None
+                next_messages = await redis.lrange(broker.queue_name, -_LOOK_AT_MESSAGES, -1)
+        except (RedisError, OSError, asyncio.TimeoutError) as exc:
+            logger.warning(f"could not ask Redis about queue {queue!r}: {exc}")
+            return None
+        if not next_messages:
+            return arc.tz.utcnow()
+        task_ids = []
+        for message in next_messages:
+            with contextlib.suppress(Exception):  # not a message of ours: it says nothing about ours
+                task_ids.append(broker.formatter.loads(message=message).task_id)
+        async with arc.pgdb.acquire() as conn:
+            oldest = await conn.fetchval(
+                'SELECT min(queued_at) FROM "_job_log" WHERE task_id = ANY($1::text[]) AND status = \'Queued\'', task_ids
+            )
+        # None of them has a row that waits (runs the scheduler sent have none yet): nothing to go by, so none is lost.
+        return oldest or datetime.min.replace(tzinfo=timezone.utc)
+
+    async def _send_again(self, queue: str, queued_before: datetime) -> int:
+        """Sends the queue's jobs that nobody is going to start to its workers once more. `queued_at` becomes now, as
+        they are at the end of the queue again."""
+        async with arc.pgdb.acquire() as conn:
+            rows = await conn.fetch(
+                'UPDATE "_job_log" SET queued_at = now(), lease_expires_at = NULL WHERE id IN ('
+                f'SELECT id FROM "_job_log" WHERE {_LEFT_WAITING} AND queue = $2 '
+                "ORDER BY queued_at NULLS FIRST LIMIT $3 FOR UPDATE SKIP LOCKED) RETURNING *",
+                queued_before,
+                queue,
+                _RESEND_BATCH,
+            )
+        for row in rows:
+            payload = row["payload"]
+            await self._message(
+                row["task_id"], row["task_name"], queue, (payload.get("module") or "", payload.get("qualname") or ""),
+                payload.get("args") or [], payload.get("kwargs") or {}, self._row_labels(row),
+            )()  # fmt: skip
+        if rows:
+            logger.info(f"sent {len(rows)} job(s) to queue {queue!r} again")
+        return len(rows)
+
+    @staticmethod
+    def _row_labels(row: Any) -> dict[str, str]:
+        """The call context of a job, as far as its row has it: it runs as whoever queued it."""
+        labels = {"arc_ctx_request_id": row["request_id"], "arc_ctx_actor": row["triggered_by"]}
+        return {k: v for k, v in labels.items() if v}
+
     async def _reap_and_run_stale(self, limit: int | None = None) -> int:
-        """Claims lineup-owned jobs (`executor='lineup'`) abandoned by a
-        dead process — stuck 'Queued' because the kick to Redis/Valkey never
-        landed or nobody's listening on that queue right now, or stuck
-        'Running' because the worker process that popped it off Redis/Valkey died
-        mid-job (ListQueueBroker's own known limitation — see this module's
-        docstring: a message is gone from the list the instant a worker BRPOPs
-        it, before the job finishes, so a worker crash after that point has
-        nothing left to redeliver from Redis/Valkey itself). `FOR UPDATE SKIP
-        LOCKED` lets any number of processes with lineup open run this
-        concurrently with zero coordination.
+        """Finds the lineup-owned jobs (`executor='lineup'`) that nobody is going to run by themselves, and has them
+        run. Gives how many it dealt with. Those are jobs
 
-        A worker claims its row (with a lease it keeps renewing) before it
-        runs a job (_claim_for_run), so a job that is merely slow is never
-        taken from it: only a "Running" row whose lease lapsed, or a
-        "Queued" row older than `lineup_requeue_grace_seconds`, is
-        abandoned.
+          * whose process died while it ran them (_put_back_abandoned; ListQueueBroker takes a message off the list
+            before the job runs, so Redis has nothing left to deliver again), or was stopped (_execute),
+          * that asked to run again later, once that pause is over,
+          * whose message never reached Redis, or was lost there: queued for longer than
+            `lineup_requeue_grace_seconds`, and no message of theirs waits (_lost_before).
 
-        Runs the job DIRECTLY off the row's own `payload` — dynamic import,
-        same _dispatch_module_allowed() trust boundary as a Redis/Valkey-delivered
-        message gets (a reaped row is reconstructed from data this process
-        itself wrote via enqueue()/enqueue_by_path(), not something arriving
-        over the wire from elsewhere, but there is no reason to hold it to a
-        LOOSER standard than that path just because of that) — never
-        through TaskIQ/Redis-or-Valkey at all, which is the whole point: this is the
-        recovery path for when Redis/Valkey already failed to deliver or never got
-        the chance to.
+        They are sent to their queue again, so that its workers run them, within the limits those have. Only when no
+        worker takes jobs from the queue, or Redis is away, does this process run them itself, from the row's own
+        `payload` and without Redis - then also those whose message is still waiting there. When a worker does get
+        such a message later, it finds the row claimed and leaves it.
 
-        Only touches `executor='lineup', payload IS NOT NULL` rows — a
-        Scheduler-fired job (never went through enqueue() at all) has no
-        payload to run from and is only marked failed, by
-        _fail_abandoned_runs; relay runs the equivalent reaper for its own `executor=
-        'relay'` rows (relay/background_jobs.py's _reap_stale_jobs).
+        `FOR UPDATE SKIP LOCKED` lets any number of processes do this at the same time. Rows without a payload (a
+        Scheduler-fired run) cannot be run from here and are marked failed by _fail_abandoned_runs; relay has the
+        equivalent for its own `executor='relay'` rows (relay/background_jobs.py's _reap_stale_jobs).
 
-        One fresh `claim_token` for the WHOLE batch this pass claims, not
-        one per row — see relay.background_jobs._reap_stale_jobs's own
-        docstring for why that's still a correct fence. Every row this
-        pass claims is dispatched CONCURRENTLY (asyncio.gather), not
-        serially — with a per-row heartbeat now renewing each one's own
-        lease independently, a serial await here would burn down row N's
-        lease clock (already ticking since its own claim UPDATE above)
-        while rows 1..N-1 ran first, shrinking its real runway before its
-        own heartbeat even gets to start."""
+        What this process runs itself goes through the same _dispatch_module_allowed() check as a message does. One
+        fresh `claim_token` serves the WHOLE batch - see relay's _reap_stale_jobs for why that is still a correct
+        fence - and the jobs run CONCURRENTLY, each with its own heartbeat."""
+        await self._put_back_abandoned()
+        queued_before = arc.tz.ago(seconds=self._requeue_grace_seconds())
+        async with arc.pgdb.acquire() as conn:
+            queues = [
+                row["queue"]
+                for row in await conn.fetch(f'SELECT DISTINCT queue FROM "_job_log" WHERE {_LEFT_WAITING}', queued_before)
+            ]
+        sent, without_worker = 0, []
+        for queue in queues:
+            lost_before = await self._lost_before(queue)
+            if lost_before is None:
+                without_worker.append(queue)
+            else:
+                sent += await self._send_again(queue, min(queued_before, lost_before))
+        if not without_worker:
+            return sent
+
         if limit is None:
             limit = _reap_batch_size(getattr(getattr(arc, "pgdb", None), "max_size", None))
         started_at = arc.tz.utcnow()
         lease_until = arc.tz.add(seconds=_JOB_LEASE_SECONDS, base=started_at)
         claim_token = uuid.uuid4().hex
-        # What counts as abandoned. A job a worker is running holds a lease
-        # that its heartbeat keeps renewing, so a Running row is only taken
-        # once that lease has lapsed. A Queued row is only taken after the
-        # grace period: until then its message may simply be waiting in
-        # Redis for a free worker. A Running row with NO lease comes from a
-        # worker that predates leases; it is taken only after a long time.
-        queued_before = arc.tz.ago(seconds=self._requeue_grace_seconds())
-        legacy_running_before = arc.tz.ago(seconds=_LEGACY_RUNNING_GRACE_SECONDS)
         async with arc.pgdb.acquire() as conn:
             claimed = await conn.fetch(
-                'UPDATE "_job_log" SET status=$1, claimed_by=$2, lease_expires_at=$3, '
-                "started_at=COALESCE(started_at, $4), claim_token=$5 "
-                "WHERE id IN ("
-                '  SELECT id FROM "_job_log" '
-                "  WHERE executor=$6 AND payload IS NOT NULL "
-                "    AND ("
-                "      (status = 'Queued' "
-                "        AND (lease_expires_at IS NULL OR lease_expires_at < now()) "
-                "        AND (queued_at IS NULL OR queued_at < $8)) "
-                "      OR (status = 'Running' "
-                "        AND (lease_expires_at < now() "
-                "          OR (lease_expires_at IS NULL "
-                "              AND (COALESCE(started_at, queued_at) IS NULL "
-                "                   OR COALESCE(started_at, queued_at) < $9))))"
-                "    ) "
-                "  ORDER BY queued_at NULLS FIRST "
-                "  LIMIT $7 "
-                "  FOR UPDATE SKIP LOCKED"
-                ") RETURNING *",
-                "Running",
+                "UPDATE \"_job_log\" SET status = 'Running', claimed_by = $2, lease_expires_at = $3, started_at = $4, "
+                "claim_token = $5, error = NULL "
+                f'WHERE id IN (SELECT id FROM "_job_log" WHERE {_LEFT_WAITING} AND queue = ANY($6::text[]) '
+                "ORDER BY queued_at NULLS FIRST LIMIT $7 FOR UPDATE SKIP LOCKED) RETURNING *",
+                queued_before,
                 self._worker_id,
                 lease_until,
                 started_at,
                 claim_token,
-                "lineup",
+                without_worker,
                 limit,
-                queued_before,
-                legacy_running_before,
             )
 
         async def _run_and_log(row: Any) -> None:
@@ -1346,8 +1505,9 @@ class LineupProvider:
             except Exception as exc:  # noqa: BLE001 - already recorded on the row; keep reaping
                 logger.error(f"reaped lineup job {row['id']} failed: {exc}")
 
-        await asyncio.gather(*(_run_and_log(row) for row in claimed))
-        return len(claimed)
+        # return_exceptions: when the pass is cancelled, it ends only once every job has recorded that
+        await asyncio.gather(*(_run_and_log(row) for row in claimed), return_exceptions=True)
+        return sent + len(claimed)
 
     async def _heartbeat_job_lease(self, row_id: Any, claim_token: str) -> None:
         """Renews lease_expires_at for as long as _run_claimed_row is
@@ -1406,53 +1566,29 @@ class LineupProvider:
         payload = row["payload"] or {}
         module_path, qualname = payload.get("module"), payload.get("qualname")
         args, kwargs = payload.get("args") or [], payload.get("kwargs") or {}
-        row_id, task_name = row["id"], row["task_name"]
-        claim_token = row["claim_token"]
-        started_at = row["started_at"] or arc.tz.utcnow()
-        heartbeat = asyncio.create_task(self._heartbeat_job_lease(row_id, claim_token))
-        status, error = "success", None
-        try:
-            if not self._dispatch_module_allowed(module_path):
+        task_name = row["task_name"]
+
+        async def run() -> None:
+            if not self._dispatch_module_allowed(module_path or ""):
                 raise PermissionError(
                     f"refusing to run reaped job '{module_path}.{qualname}' — its root module "
                     f"is not an installed ARC plugin package."
                 )
             target = self._reapable_target(task_name, module_path, qualname)
-            reaped_labels = {"arc_ctx_request_id": row["request_id"], "arc_ctx_actor": row["triggered_by"]}
-            with self._bind_context(self._with_actor({k: v for k, v in reaped_labels.items() if v}, task_name)):
+            with self._bind_context(self._with_actor(self._row_labels(row), task_name)):
                 await self._run_with_deadline(task_name, lambda: target(*args, **kwargs))
-        except asyncio.CancelledError:
-            status, error = "cancelled", "reaper task was cancelled (process shutdown)"
-            raise
-        except Exception as exc:
-            status, error = "failed", f"{type(exc).__name__}: {exc}"
-            arc.errors.capture(exc, source="lineup", job=task_name, kind="Reaped")
-            raise
-        finally:
-            heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
-            finished_at = arc.tz.utcnow()
-            try:
-                async with arc.pgdb.acquire() as conn:
-                    updated = await conn.fetchval(
-                        'UPDATE "_job_log" SET status=$1, error=$2, finished_at=$3, '
-                        "duration_ms=$4 WHERE id=$5 AND claim_token=$6 RETURNING id",
-                        status,
-                        error,
-                        finished_at,
-                        int((finished_at - started_at).total_seconds() * 1000),
-                        row_id,
-                        claim_token,
-                    )
-                if updated is None:
-                    logger.warning(
-                        f"reaped lineup job {row_id} ({task_name}) finished ({status}) but its "
-                        f"claim was already reclaimed by another poller — not overwriting that "
-                        f"poller's own result"
-                    )
-            except Exception as log_exc:
-                logger.error(f"failed to write finished _job_log row for reaped {task_name}: {log_exc}")
+
+        await self._execute(
+            _Claim(row_id=row["id"], token=row["claim_token"]),
+            run,
+            kind="Reaped",
+            task_id=row["task_id"],
+            task_name=task_name,
+            queue=row["queue"],
+            job_type=row["job_type"],
+            queued_by=row["queued_by"],
+            started_at=row["started_at"],
+        )
 
 
 CONCURRENCY_KEY = "lineup_concurrency"
@@ -1480,10 +1616,10 @@ def register(kernel: Any) -> None:
         REQUEUE_GRACE_KEY,
         type=int,
         default=_DEFAULT_REQUEUE_GRACE_SECONDS,
-        doc="How many seconds a background job may wait in the queue before the web servers and workers take it "
-        "over and run it themselves. Normally a worker picks a job up within a moment; this only matters when "
-        "Redis lost the job or every worker is busy. Too low and a job that is merely waiting its turn may be "
-        "run twice; too high and a job lost by Redis waits that long before it runs.",
+        doc="How many seconds a background job waits in the queue before ARC checks whether it got lost. A job that Redis "
+        "lost is sent to its queue again; one that only waits its turn is left alone. When no worker takes jobs from "
+        "the queue, or Redis is away, the web servers and the other workers run the job themselves after this time. "
+        "Too high and a lost job waits that long before it runs.",
     )
     kernel.settings.declare(
         JOB_TIMEOUT_KEY,

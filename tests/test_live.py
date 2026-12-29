@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
+import pytest
 from arc.testing import live_project
 
 
-def test_jobs(tmp_path):
+@pytest.mark.parametrize("script", ["jobs.py", "restarts.py"])
+def test_jobs(tmp_path, script):
     with live_project(tmp_path, Path(__file__).parents[2]) as project:
-        project.run(Path(__file__).parent / "live" / "jobs.py")
+        project.run(Path(__file__).parent / "live" / script)

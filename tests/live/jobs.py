@@ -86,8 +86,12 @@ async def main(check):
     check("worker killed: the scheduled run is failed", (marked, got["status"], got["error"]) == (1, "failed", "The worker stopped before the job finished."), (marked, got))
     check("it ended at the last sign of life", 25 < (got["finished_at"] - got["started_at"]).total_seconds() < 35 and got["duration_ms"] is None, got)
     again = await arc.lineup._reap_and_run_stale()
-    got = again, await orders("Jkill"), (await run_row(killed))["status"], await notes()
-    check("only the queued job runs again, not the scheduled one", got == (1, ["a", "b"], "failed", 1), got)
+    got = again, await job_statuses("Jkill"), await orders("Jkill")
+    check("the killed worker may be back soon: the job waits for it in its queue", got == (1, {"slow": "Queued"}, []), got)
+    with lineup_worker():
+        await until(lambda: job_statuses("Jkill"), lambda found: found.get("slow") in ENDED)
+    got = await orders("Jkill"), (await run_row(killed))["status"], await notes()
+    check("only the queued job runs again, not the scheduled one", got == (["a", "b"], "failed", 1), got)
 
     # the database was away when the job started, so the row is only made at the end
     now = arc.tz.utcnow()

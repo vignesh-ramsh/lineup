@@ -44,7 +44,8 @@ from arc.settings import SettingsManager
 # if redix ever renamed it; importing the constant can't.
 from redix import URL_KEY, LockLostError
 
-from .sharing import HomeSlots, IdleBorrower, sharing_enabled, strict_queues
+from . import ANNOUNCE_SECONDS, STOP_GRACE_SECONDS
+from .sharing import HomeSlots, IdleBorrower, guest_queue_names, sharing_enabled, strict_queues
 
 app = typer.Typer(help="Commands for the lineup provider (durable jobs + scheduling).")
 console = Console()
@@ -104,7 +105,8 @@ async def _open_all_capabilities(*, exclude: frozenset[str] = frozenset()) -> No
 
 
 async def _close_all_capabilities(*, exclude: frozenset[str] = frozenset()) -> None:
-    for name, cap in _live_kernel().capabilities().items():
+    # The last one opened first: the others need the database until they are closed (jobs that are cut off are recorded).
+    for name, cap in reversed(_live_kernel().capabilities().items()):
         if name in exclude:
             continue
         close_fn = getattr(cap.instance, "close", None)
@@ -270,9 +272,27 @@ async def _consume(
     (lineup.sharing). With that setting off the borrower only checks it once a second."""
     slots = HomeSlots()
     borrower = IdleBorrower(home_queues=target, slots=slots, shutdown_event=shutdown_event)
+
+    async def announce() -> None:
+        while not shutdown_event.is_set():
+            helped = guest_queue_names(home=target, known=brokers, strict=strict_queues()) if sharing_enabled() else []
+            try:
+                await arc.lineup.announce([*target, *helped])
+            except Exception as exc:  # noqa: BLE001 - Redis is away; the next round says it
+                logger.warning(f"lineup worker: could not announce its queues: {exc}")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(shutdown_event.wait(), ANNOUNCE_SECONDS)
+
+    async def stop() -> None:
+        """The listeners and the borrower wait for their running jobs; this makes sure that it does not take for ever."""
+        await shutdown_event.wait()
+        await arc.lineup.stop_jobs(STOP_GRACE_SECONDS)
+
     await asyncio.gather(
         *(_resilient_listen(brokers[name], name, shutdown_event, per_queue, slots) for name in target),
         borrower.run(),
+        announce(),
+        stop(),
     )
 
 
