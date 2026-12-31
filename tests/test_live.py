@@ -6,7 +6,7 @@ import pytest
 from arc.testing import live_project
 
 
-@pytest.mark.parametrize("script", ["jobs.py", "restarts.py"])
+@pytest.mark.parametrize("script", ["jobs.py", "restarts.py", "caller.py"])
 def test_jobs(tmp_path, script):
     with live_project(tmp_path, Path(__file__).parents[2]) as project:
         project.run(Path(__file__).parent / "live" / script)

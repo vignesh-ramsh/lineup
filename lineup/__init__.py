@@ -973,6 +973,12 @@ class LineupProvider:
             return contextlib.nullcontext()
 
     @staticmethod
+    def _caller_labels(labels: Any) -> dict[str, str]:
+        """The part of the message labels that says who queued the job, kept on its `_job_log` row so that a
+        run off the row alone has the same caller."""
+        return {k: v for k, v in (labels or {}).items() if k.startswith("arc_ctx_")}
+
+    @staticmethod
     def _with_actor(labels: Any, task_name: str) -> dict:
         """`labels`, plus an `arc_ctx_actor` naming this job when it carries no user or actor of its own: a
         scheduler-fired run is `cron:<task>`, anything else `job:<task>`. Without it, a write the job makes
@@ -989,7 +995,8 @@ class LineupProvider:
         contextvar so the log line is still correct when relay isn't
         installed at all."""
         labels = labels or {}
-        return labels.get("arc_ctx_request_id"), labels.get("arc_ctx_user") or labels.get("arc_ctx_actor")
+        who = labels.get("arc_ctx_username") or labels.get("arc_ctx_user") or labels.get("arc_ctx_actor")
+        return labels.get("arc_ctx_request_id"), who  # the same order as arc.relay.actor()
 
     def tasks(self) -> dict[str, Any]:
         """Every registered task, keyed by its `{plugin}.{fn.__name__}`
@@ -1072,7 +1079,13 @@ class LineupProvider:
             "request_id": request_id,
             "triggered_by": triggered_by,
             "payload": (
-                {"module": reference[0], "qualname": reference[1], "args": list(args), "kwargs": kwargs}
+                {
+                    "module": reference[0],
+                    "qualname": reference[1],
+                    "args": list(args),
+                    "kwargs": kwargs,
+                    "context": self._caller_labels(labels),  # for a run off the row alone, see _row_labels()
+                }
                 if reference is not None
                 else None
             ),
@@ -1492,7 +1505,11 @@ class LineupProvider:
 
     @staticmethod
     def _row_labels(row: Any) -> dict[str, str]:
-        """The call context of a job, as far as its row has it: it runs as whoever queued it."""
+        """The call context of a job, from its row: it runs as whoever queued it, with their roles. A row from
+        before that was saved only has a name to record, and no roles."""
+        saved = (row["payload"] or {}).get("context")
+        if saved:
+            return dict(saved)
         labels = {"arc_ctx_request_id": row["request_id"], "arc_ctx_actor": row["triggered_by"]}
         return {k: v for k, v in labels.items() if v}
 

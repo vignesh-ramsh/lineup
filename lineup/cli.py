@@ -143,6 +143,12 @@ def _boot() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", arc.ArcAdvisory)
         arc.boot()
+    # Both commands are started through `arc`, but the work they run is other people's: without this, work with
+    # nobody named behind it would count as a command typed at a terminal, which has every role.
+    kernel = _live_kernel()
+    run_as_service = getattr(kernel.get("relay"), "run_as_service", None) if kernel.has("relay") else None
+    if callable(run_as_service):
+        run_as_service()
 
 
 #: Set by the SIGINT/SIGTERM handlers below. Whatever surfaces after it is set is the process
